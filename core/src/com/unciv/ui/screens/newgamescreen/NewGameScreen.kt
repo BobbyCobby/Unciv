@@ -330,6 +330,7 @@ class NewGameScreen(
                 val randomPool = gameInfo.civilizations.filter { it.isMajorCiv }.map { it.civID }.toMutableSet()
                 fun Civilization.assign(playerInfo: Player) {
                     playerType = playerInfo.playerType
+                    playerId = playerInfo.playerId
                     randomPool.remove(civID)
                 }
                 for (playerInfo in gameSetupInfo.gameParameters.players) {
@@ -348,6 +349,24 @@ class NewGameScreen(
                     gameInfo.nextTurn() // TODO Risky - triggers?
                     gameInfo.turns--
                 }
+
+                // A scenario is a saved GameInfo, so its old game parameters would
+                // otherwise override the multiplayer setup selected on this screen.
+                // Keep the scenario's gameplay/ruleset settings, but replace the
+                // player list and multiplayer-specific settings with the new setup.
+                val scenarioParameters = gameInfo.gameParameters
+                val setupParameters = gameSetupInfo.gameParameters
+                scenarioParameters.players = ArrayList(setupParameters.players)
+                scenarioParameters.isOnlineMultiplayer = setupParameters.isOnlineMultiplayer
+                scenarioParameters.multiplayerServerUrl = setupParameters.multiplayerServerUrl
+                scenarioParameters.anyoneCanSpectate = setupParameters.anyoneCanSpectate
+                scenarioParameters.minutesUntilSkipTurn = setupParameters.minutesUntilSkipTurn
+                scenarioParameters.minutesUntilForceResign = setupParameters.minutesUntilForceResign
+                scenarioParameters.minutesRecoveredPerTurn = setupParameters.minutesRecoveredPerTurn
+
+                // Each launch of a scenario must create a distinct multiplayer game.
+                // The gameId stored in the scenario file is shared by every launch.
+                gameInfo.gameId = java.util.UUID.randomUUID().toString()
                 gameInfo
             }
         } catch (exception: Exception) {
