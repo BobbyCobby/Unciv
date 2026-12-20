@@ -18,6 +18,7 @@ import com.unciv.logic.trade.TradeRequest
 import com.unciv.models.Counter
 import com.unciv.models.metadata.GameParameters
 import com.unciv.models.ruleset.Building
+import com.unciv.models.ruleset.Building.BuildingType
 import com.unciv.models.ruleset.Policy
 import com.unciv.models.ruleset.nation.CityStateType
 import com.unciv.models.ruleset.nation.Difficulty
@@ -47,6 +48,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 import com.unciv.logic.automation.Timers.Companion.timeThis
 import com.unciv.logic.civilization.managers.quests.QuestManager
+import kotlin.sequences.filter
 import kotlin.text.toFloat
 
 enum class Proximity : IsPartOfGameInfoSerialization {
@@ -84,15 +86,30 @@ class Civilization : IsPartOfGameInfoSerialization {
 
     @Transient
     lateinit var nation: Nation
+        private set
+
+    // Constant per nation, cached by setNationTransient()
+    @Transient
+    var isMajorCiv = false
+        private set
+    @Transient
+    var isMinorCiv = false
+        private set
+    @Transient
+    var isCityState = false
+        private set
+    @Transient
+    var isBarbarian = false
+        private set
+    @Transient
+    var isSpectator = false
+        private set
     
     @Transient
     var state = GameContext.EmptyState
 
     @Transient
     val units = UnitManager(this)
-
-    @Transient
-    var threatManager = ThreatManager(this)
 
     @Transient
     var diplomacyFunctions = DiplomacyFunctions(this)
@@ -287,7 +304,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     }
 
     constructor(nation: Nation) {
-        this.nation = nation
+        setNation(nation)
         this.civName = nation.name
         this.civID = nation.name
     }
@@ -298,7 +315,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     }
 
     constructor(nation: Nation, civID: String) {
-        this.nation = nation
+        setNation(nation)
         this.civName = nation.name
         this.civID = civID
     }
@@ -394,7 +411,7 @@ class Civilization : IsPartOfGameInfoSerialization {
      */
     @Readonly
     fun getKnownCivs() = diplomacy.values.asSequence().map { it.otherCiv }
-        .filter { !it.isDefeated() && !it.isSpectator() }
+        .filter { !it.isDefeated() && !it.isSpectator }
 
 
     @Readonly
@@ -405,7 +422,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     @Readonly
     fun forEachKnownCiv(withSpectators:Boolean=false, op: (civ: Civilization) -> Unit) {
         diplomacy.values.forEach { 
-            if (!it.otherCiv.isDefeated() && (withSpectators || !it.otherCiv.isSpectator()))
+            if (!it.otherCiv.isDefeated() && (withSpectators || !it.otherCiv.isSpectator))
                 op(it.otherCiv)
         }
     }
@@ -429,19 +446,11 @@ class Civilization : IsPartOfGameInfoSerialization {
     @Readonly fun isOneCityChallenger() = playerType == PlayerType.Human && gameInfo.gameParameters.oneCityChallenge
     /** Always false for AI since currentPlayerCiv is only set for human players */
     @Readonly fun isCurrentPlayer() = gameInfo.currentPlayerCiv == this
-    @Readonly fun isMajorCiv() = nation.isMajorCiv
-    @Readonly fun isMinorCiv() = nation.isCityState || nation.isBarbarian
-    
-    val isCityState get() = nation.isCityState
-    val isBarbarian get() = nation.isBarbarian
-    
-
-    @Readonly fun isSpectator() = nation.isSpectator
     @Readonly fun isAlive(): Boolean = !isDefeated()
 
     /** A human player who lost in singleplayer keeps playing as a de-facto spectator, and should get the same map visibility.
      *  [GameInfo.turns] > 0 guards against the setup phase, where every civ is briefly "defeated" (zero units) before starting units are placed. */
-    @Readonly fun hasSpectatorVision() = isSpectator()
+    @Readonly fun hasSpectatorVision() = isSpectator
         || (isDefeated() && isCurrentPlayer() && !gameInfo.gameParameters.isOnlineMultiplayer && gameInfo.turns > 0)
 
     @delegate:Transient
@@ -631,6 +640,7 @@ class Civilization : IsPartOfGameInfoSerialization {
 
         yieldAll(civResourcesUniqueMap.getMatchingUniques(uniqueType, gameContext))
         yieldAll(gameInfo.getGlobalUniques().getMatchingUniques(uniqueType, gameContext))
+        yieldAll(gameInfo.internationalProjects.values.filter { it.isConstructed() }.flatMap { it.projectUniqueMap.getMatchingUniques(uniqueType, gameContext) })
     }
 
     @Readonly
@@ -646,6 +656,7 @@ class Civilization : IsPartOfGameInfoSerialization {
         religionManager.religion?.founderBeliefUniqueMap?.forEachMatchingUnique(uniqueType, gameContext, op)
         civResourcesUniqueMap.forEachMatchingUnique(uniqueType, gameContext, op)
         gameInfo.getGlobalUniques().forEachMatchingUnique(uniqueType, gameContext, op)
+        gameInfo.internationalProjects.values.filter { it.isConstructed() }.forEach { it.projectUniqueMap.forEachMatchingUnique(uniqueType, gameContext, op) }
     }
 
     @Readonly
@@ -656,7 +667,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     ) : Sequence<Unique> = sequence {
         // Gathering all uniques into a list first since triggers can add e.g. buildings 
         // which contain triggers, causing concurrent modification errors.
-        // Cannont use getTriggeredUniques from uniqueMaps since we don't want to check conditionals yet
+        // Cannot use getTriggeredUniques from uniqueMaps since we don't want to check conditionals yet
         yieldAll(nation.uniqueMap.getAllUniques())
         yieldAll(cities.asSequence().flatMap { city -> city.cityConstructions.builtBuildingUniqueMap.getAllUniques() })
         if (religionManager.religion != null)
@@ -664,7 +675,9 @@ class Civilization : IsPartOfGameInfoSerialization {
         yieldAll(policies.policyUniques.getAllUniques())
         yieldAll(tech.techUniques.getAllUniques())
         yieldAll(getEra().uniqueMap.getAllUniques())
+        yieldAll(cache.cityStateBonusUniqueMaps.asSequence().flatMap { it.getAllUniques() })
         yieldAll(gameInfo.getGlobalUniques().uniqueMap.getAllUniques())
+        yieldAll(gameInfo.internationalProjects.values.filter { it.isConstructed() }.flatMap { it.projectUniqueMap.getAllUniques() })
     }.toList().asSequence() // Then convert back to a Sequence to check conditionals when triggering rather than before triggering
         .filter { it.getModifiers(trigger).any(triggerFilter) && it.conditionalsApply(gameContext) }
         .flatMap { it.getMultiplied(gameContext) }
@@ -690,6 +703,7 @@ class Civilization : IsPartOfGameInfoSerialization {
         yieldAll(policies.policyUniques.getAllUniques())
         yieldAll(tech.techUniques.getAllUniques())
         yieldAll(getEra().uniqueMap.getAllUniques())
+        yieldAll(cache.cityStateBonusUniqueMaps.asSequence().flatMap { it.getAllUniques() })
         yieldAll(gameInfo.getGlobalUniques().uniqueMap.getAllUniques())
     }.toList().asSequence() // Then convert back to a Sequence to check conditionals when triggering rather than before triggering
         .filter { it.getModifiers(trigger).any(triggerFilter) && it.conditionalsApply(gameContext) }
@@ -728,7 +742,9 @@ class Civilization : IsPartOfGameInfoSerialization {
         policies.policyUniques.forEachUnique(uniqueFilter, listOp)
         tech.techUniques.forEachUnique(uniqueFilter, listOp)
         getEra().uniqueMap.forEachUnique(uniqueFilter, listOp)
+        cache.cityStateBonusUniqueMaps.forEach { it.forEachUnique(uniqueFilter, listOp) }
         gameInfo.getGlobalUniques().uniqueMap.forEachUnique(uniqueFilter, listOp)
+        gameInfo.internationalProjects.values.filter { it.isConstructed() }.forEach { it.projectUniqueMap.forEachUnique(uniqueFilter, listOp) }
         // now its safe to do the op, which might mutate the lists
         uniqueList.forEach { it.forEachMultiplied(gameContext, op) }
     }
@@ -835,7 +851,7 @@ class Civilization : IsPartOfGameInfoSerialization {
      */
     @Readonly
     fun isDefeated() = when {
-        isBarbarian || isSpectator() -> false     // Barbarians and voyeurs can't lose
+        isBarbarian || isSpectator -> false     // Barbarians and voyeurs can't lose
         hasEverOwnedOriginalCapital -> cities.isEmpty()
         else -> units.getCivUnitsSize() == 0
     }
@@ -937,7 +953,7 @@ class Civilization : IsPartOfGameInfoSerialization {
         scoreBreakdown["Tiles"] = cities.sumOf { city -> city.getTiles().count { !it.isWater } } * 1 * mapSizeModifier
         scoreBreakdown["Wonders"] = modConstants.scoreFromWonders * cities
             .sumOf { city ->
-                city.cityConstructions.getBuiltBuildings().count { it.isWonder }
+                city.cityConstructions.getBuiltBuildings().count { it.type == BuildingType.Wonder }
             }.toDouble()
         scoreBreakdown["Technologies"] = tech.techsResearched.size * 4.0
         scoreBreakdown["Future Tech"] = tech.repeatingTechsResearched * 10.0
@@ -961,8 +977,17 @@ class Civilization : IsPartOfGameInfoSerialization {
      *  And if the civs don't yet know who they are then they don't know if they're barbarians =\
      *  */
     fun setNationTransient() {
-        nation = gameInfo.ruleset.nations[civName]
-                ?: throw MissingNationException("Nation $civName is not found!", gameInfo.ruleset.mods)
+        setNation(gameInfo.ruleset.nations[civName]
+                ?: throw MissingNationException("Nation $civName is not found!", gameInfo.ruleset.mods))
+    }
+
+    fun setNation(nation: Nation) {
+        this.nation = nation
+        isMajorCiv = nation.isMajorCiv
+        isCityState = nation.isCityState
+        isBarbarian = nation.isBarbarian
+        isSpectator = nation.isSpectator
+        isMinorCiv = isCityState || isBarbarian
     }
 
     fun setTransients():Unit = timeThis("Civilization.setTransients") {
@@ -1014,11 +1039,11 @@ class Civilization : IsPartOfGameInfoSerialization {
     fun mayVoteForDiplomaticVictory() =
         // Does not need checks for Barbarians or dead civs because the callers already ensure that
         // (NextTurnAutomation.tryVoteForDiplomaticVictory and NextTurnAction.WorldCongressVote)
-        !isSpectator()
+        !isSpectator
         && getTurnsTillNextDiplomaticVote() == 0
         && civID !in gameInfo.diplomaticVictoryVotesCast.keys
         // Only vote if there is someone to vote for, may happen in one-more-turn mode
-        && gameInfo.civilizations.any { it.isMajorCiv() && !it.isDefeated() && it != this }
+        && gameInfo.civilizations.any { it.isMajorCiv && !it.isDefeated() && it != this }
 
     fun diplomaticVoteForCiv(chosenCivID: String?) {
         gameInfo.diplomaticVictoryVotesCast[civID] = chosenCivID
@@ -1027,7 +1052,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     @Readonly
     fun shouldShowDiplomaticVotingResults() =
          flagsCountdown[CivFlags.ShowDiplomaticVotingResults.name] == 0
-         && gameInfo.civilizations.any { it.isMajorCiv() && !it.isDefeated() && it != this }
+         && gameInfo.civilizations.any { it.isMajorCiv && !it.isDefeated() && it != this }
 
 
     /** Modify gold by a given amount making sure it does neither overflow nor underflow.
@@ -1179,7 +1204,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     // At the moment, the "last unit down" callers do not pass a location, the city ones do - because the former isn't interesting
     fun destroy(notificationLocation: HexCoord? = null) {
         revealMapWhenDefeated()
-        val destructionText = if (isMajorCiv()) "The civilization of [$civName] has been destroyed!"
+        val destructionText = if (isMajorCiv) "The civilization of [$civName] has been destroyed!"
             else "The City-State of [$civName] has been destroyed!"
         for (civ in gameInfo.civilizations) {
             if (civ.isDefeated()) continue // addNotification will ignore barbarians and other AI
@@ -1288,7 +1313,7 @@ class Civilization : IsPartOfGameInfoSerialization {
     @Readonly
     fun shouldHideCivCount(): Boolean {
         if (!gameInfo.gameParameters.randomNumberOfPlayers) return false
-        val knownCivs = 1 + getKnownCivs().count { it.isMajorCiv() }
+        val knownCivs = 1 + getKnownCivs().count { it.isMajorCiv }
         if (knownCivs >= gameInfo.gameParameters.maxNumberOfPlayers) return false
         if (hasUnique(UniqueType.OneTimeRevealEntireMap)) return false
         // Other ideas? viewableTiles.size == gameInfo.tileMap.tileList.size seems not quite useful...
@@ -1299,12 +1324,12 @@ class Civilization : IsPartOfGameInfoSerialization {
 
     @Readonly
     fun getLastSeenImprovement(position: HexCoord): String? {
-        if (isAI() || isSpectator()) return null
+        if (isAI() || isSpectator) return null
         return lastSeenImprovement[position]
     }
     
     fun setLastSeenImprovement(position: HexCoord, improvement: String?) {
-        if (isAI() || isSpectator()) return
+        if (isAI() || isSpectator) return
         if (improvement == null)
             lastSeenImprovement.remove(position)
         else
@@ -1323,6 +1348,8 @@ class CivilizationInfoPreview() {
     var playerMinutesBeforeForceResign = 60*24*3
     var totalTurnTimeSeconds = 0
     var turnsPlayedAsHuman = 0
+    var isAlive: Boolean? = null
+    
     @Readonly fun isPlayerCivilization() = playerType == PlayerType.Human
 
     /**
@@ -1336,6 +1363,7 @@ class CivilizationInfoPreview() {
         playerMinutesBeforeForceResign = civilization.playerMinutesBeforeForceResign
         totalTurnTimeSeconds = civilization.totalTurnTimeSeconds
         turnsPlayedAsHuman = civilization.turnsPlayedAsHuman
+        isAlive = civilization.isAlive()
     }
 }
 

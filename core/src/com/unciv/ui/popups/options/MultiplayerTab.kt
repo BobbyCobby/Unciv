@@ -11,6 +11,7 @@ import com.unciv.logic.multiplayer.Multiplayer
 import com.unciv.logic.multiplayer.storage.AuthStatus
 import com.unciv.logic.multiplayer.storage.FileStorageRateLimitReached
 import com.unciv.logic.multiplayer.storage.MultiplayerAuthException
+import com.unciv.models.translations.tr
 import com.unciv.ui.audio.SoundPlayer
 import com.unciv.ui.components.extensions.addSeparator
 import com.unciv.ui.components.extensions.isEnabled
@@ -110,7 +111,7 @@ internal class MultiplayerTab(
             // we can't trim on 'fixTextFieldUrlOnType' for reasons
             val uri = URI(multiplayerServerTextField.text.trimEnd('/'))
             if (uri.scheme != "http" && uri.scheme != "https") {
-                throw Error("URL must start with http:// or https://")
+                throw Error("URL must start with http:// or https://".tr())
             }
 
                 // URL has stricter validation than URI
@@ -176,7 +177,7 @@ internal class MultiplayerTab(
 
             val password = mpSettings.getCurrentServerPassword()
             if (password != null) {
-                authStatusLabel.setText("Validating your authentication status...")
+                authStatusLabel.setText("Validating your authentication status...".tr())
                 Concurrency.run {
                     val userId = mpSettings.getUserId()
                     val authStatus = mpServer.fileStorage()
@@ -190,7 +191,7 @@ internal class MultiplayerTab(
                     }
 
                     Concurrency.runOnGLThread {
-                        authStatusLabel.setText(newAuthStatusText)
+                        authStatusLabel.setText(newAuthStatusText.tr())
                     }
                 }
             }

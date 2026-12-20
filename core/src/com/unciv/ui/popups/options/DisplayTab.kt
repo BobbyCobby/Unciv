@@ -3,20 +3,23 @@ package com.unciv.ui.popups.options
 import com.badlogic.gdx.Application
 import com.badlogic.gdx.Gdx
 import com.badlogic.gdx.graphics.Color
+import com.badlogic.gdx.scenes.scene2d.actions.Actions
 import com.unciv.GUI
+import com.unciv.UncivGame
 import com.unciv.models.metadata.GameSettings
 import com.unciv.models.metadata.GameSettings.ScreenSize
 import com.unciv.models.skins.SkinCache
 import com.unciv.models.tilesets.TileSetCache
 import com.unciv.models.translations.tr
 import com.unciv.ui.components.extensions.brighten
+import com.unciv.ui.components.extensions.toLabel
 import com.unciv.ui.components.extensions.toTextButton
 import com.unciv.ui.components.input.onClick
 import com.unciv.ui.components.widgets.WrappableLabel
 import com.unciv.ui.images.ImageGetter
 import com.unciv.ui.popups.ConfirmPopup
-import com.unciv.ui.screens.basescreen.TextureArraySpriteBatch
 import com.unciv.ui.screens.worldscreen.NotificationsScroll
+import com.unciv.ui.screens.worldscreen.WorldScreen
 import com.unciv.utils.Display
 import com.unciv.utils.ScreenMode
 import com.unciv.utils.ScreenOrientation
@@ -61,6 +64,7 @@ internal class DisplayTab(
         addCheckbox("Never close popups by clicking outside", settings::forbidPopupClickBehindToClose)
         addCheckbox("Use circles to indicate movable tiles", settings::useCirclesToIndicateMovableTiles, updateWorld = true)
         addPediaUnitArtSizeSlider()
+        addTileInfoPositionSelect()
 
         addHeader("Visual Hints")
 
@@ -87,23 +91,20 @@ internal class DisplayTab(
         continuousRenderingLabel.wrap = true
         add(continuousRenderingLabel).colspan(2).padTop(10f).row()
 
-        addCheckbox("Disable newer rendering", settings::disableNewerRendering)
+        addCheckbox("Enable alternative rendering", settings.isAlternativeRenderingEnabled()){
+            settings.alternativeRendering = it
+            reloadWorldAndOptions()
+        }
 
-        val maxTextureUnitsText = 
-            try {
-                val maxTextureUnits = TextureArraySpriteBatch().maxTextureUnits
-                "Max texture units: $maxTextureUnits"
-            } catch (e: Exception) { "Error creating TextureArraySpriteBatch" }
-        
-        val maxTextureUnitsLabel = WrappableLabel(
-            maxTextureUnitsText,
-            optionsPopup.tabs.prefWidth, Color.WHITE, 14
-        )
-        maxTextureUnitsLabel.wrap = true
-        add(maxTextureUnitsLabel).colspan(2).padTop(10f).row()
-        
+        val rendererString = Gdx.graphics.glVersion.rendererString
+        fun fpsText() = "FPS: ${Gdx.graphics.framesPerSecond}\nRenderer: $rendererString"
+        val fpsLabel = fpsText().toLabel()
+        fpsLabel.actions.add(Actions.forever(Actions.run {
+            fpsLabel.setText(fpsText())
+        }))
+        add(fpsLabel).colspan(2).padTop(10f).row()
 
-        val disableNewerRenderingDescription = "On some devices the older rendering method is faster"
+        val disableNewerRenderingDescription = "On some devices this rendering method is faster"
         val disableNewerRenderingLabel = WrappableLabel(
             disableNewerRenderingDescription,
             optionsPopup.tabs.prefWidth, Color.ORANGE.brighten(0.7f), 14
@@ -143,6 +144,19 @@ internal class DisplayTab(
                 editLabel = "{Size of Unitset art in Civilopedia}:"
             )
         }
+    }
+
+    private fun addTileInfoPositionSelect() {
+        addSelectBox("Tile info pane position", settings::tileInfoPosition, GameSettings.WidgetPosition.entries) { _, _ ->
+            // This is much lighter than `reloadWorldAndOptions()` but won't recalculate the notifications scroll bottom padding right away
+            (UncivGame.Current.screen as? WorldScreen)?.run {
+                bottomTileInfoTable.setPosition()
+            }
+        }
+        val description = "You can also drag the Tile info pane between its two positions."
+        val label = WrappableLabel(description, optionsPopup.tabs.prefWidth, Color.LIME, 14)
+        label.wrap = true
+        add(label).colspan(2).padBottom(10f).row()
     }
 
     private fun addScreenModeSelectBox() {

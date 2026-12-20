@@ -183,7 +183,7 @@ object Conditionals {
             UniqueType.ConditionalWhileResearching -> checkOnCiv { tech.currentTechnology()?.matchesFilter(conditional.params[0]) == true }
             UniqueType.ConditionalNoCivAdopted -> checkOnGameInfo {
                 civilizations.none {
-                    it.isMajorCiv() &&
+                    it.isMajorCiv &&
                     it.isAlive() &&
                     (it.policies.isAdopted(conditional.params[0]) || it.religionManager.religion?.hasBelief(conditional.params[0]) == true)
                 }
@@ -239,7 +239,7 @@ object Conditionals {
             UniqueType.ConditionalCityEnhancedReligion -> checkOnCity {
                 religion.getMajorityReligion()?.isEnhancedReligion() == true }
             UniqueType.ConditionalCityThisReligion -> checkOnCity {
-                religion.getMajorityReligion() == state.relevantCiv?.religionManager?.religion }
+                religion.getMajorityReligion().let { it != null && it == state.relevantCiv?.religionManager?.religion } }
             UniqueType.ConditionalWLTKD -> checkOnCity { isWeLoveTheKingDayActive() }
             UniqueType.ConditionalCityWithBuilding ->
                 checkOnCity { cityConstructions.containsBuildingOrEquivalent(conditional.params[0]) }
@@ -331,7 +331,7 @@ object Conditionals {
                 unique != null
                     && unique.sourceObjectType == UniqueTarget.Tech
                     && checkOnGameInfo { civilizations.none {
-                        it != state.relevantCiv && it.isMajorCiv()
+                        it != state.relevantCiv && it.isMajorCiv
                             && it.tech.isResearched(unique.sourceObjectName!!) // guarded by the sourceObjectType check
                     } }
 
@@ -339,7 +339,7 @@ object Conditionals {
                 unique != null
                     && unique.sourceObjectType == UniqueTarget.Policy
                     && checkOnGameInfo { civilizations.none {
-                        it != state.relevantCiv && it.isMajorCiv()
+                        it != state.relevantCiv && it.isMajorCiv
                             && it.policies.isAdopted(unique.sourceObjectName!!) // guarded by the sourceObjectType check
                     } }
 
@@ -387,6 +387,22 @@ object Conditionals {
             UniqueType.ConditionalModNotEnabled -> checkOnGameInfo {
                 val filter = conditional.params[0]
                 (gameParameters.mods.asSequence() + gameParameters.baseRuleset).none { ModCompatibility.modNameFilter(it, filter) }
+            }
+
+            UniqueType.ConditionalInternationalProjectPlurality -> {
+                val civ = state.relevantCiv
+                val sourceName = unique?.sourceObjectName
+                val project = state.gameInfo?.getInternationalProject(sourceName)
+                if (civ == null || project == null) return false
+                project.isGreatestContributor(civ) // Civ 5 gives first player priority if tied, we give bonus to all tied players instead
+            }
+            UniqueType.ConditionalInternationalProjectContributionAbove -> {
+                val civ = state.relevantCiv
+                val sourceName = unique?.sourceObjectName
+                val project = state.gameInfo?.getInternationalProject(sourceName)
+                val percentage = Countables.getCountableAmount(conditional.params[0], state)
+                if (civ == null || project == null || percentage == null) return false
+                project.hasContributionAbove(civ, percentage)
             }
 
             else -> false

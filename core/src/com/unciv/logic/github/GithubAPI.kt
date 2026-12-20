@@ -1,11 +1,11 @@
 package com.unciv.logic.github
 
-import com.badlogic.gdx.Files
 import com.badlogic.gdx.files.FileHandle
 import com.unciv.UncivGame
 import com.unciv.json.json
 import com.unciv.logic.UncivKtor
 import com.unciv.logic.UncivShowableException
+import com.unciv.logic.files.renameOrMove
 import com.unciv.logic.github.Github.repoNameToFolderName
 import io.ktor.client.plugins.*
 import io.ktor.client.request.*
@@ -18,11 +18,9 @@ import yairm210.purity.annotations.Readonly
 import java.util.zip.ZipException
 import java.util.zip.ZipInputStream
 import kotlinx.coroutines.Job
-import java.io.File
-import java.io.FileFilter
-import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.yield
 import kotlin.time.Clock
-import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 enum class DownloadAndExtractState {
@@ -47,7 +45,7 @@ enum class DownloadAndExtractState {
  *  - https://docs.github.com/en/rest/releases/releases
  *  - https://docs.github.com/en/rest/git/trees#get-a-tree
  */
-@Suppress("PropertyName")  // We're declaring an external API schema
+@Suppress("PropertyName", "ConstPropertyName")  // We're declaring an external API schema
 object GithubAPI {
     // region URL formatters
     /**
@@ -84,10 +82,8 @@ object GithubAPI {
         val resp = client.request(block)
         val rateLimited = consumeRateLimit(resp)
 
-        return if (rateLimited) {
-            if (maxRateLimitedRetries <= 0) return resp
-            return request(maxRateLimitedRetries - 1, block)
-        } else resp
+        return if (!rateLimited || maxRateLimitedRetries <= 0) resp
+        else request(maxRateLimitedRetries - 1, block)
     }
 
     private suspend fun paginatedRequest(
@@ -109,6 +105,17 @@ object GithubAPI {
         if (branch.length == 40 && branch.all { it.isHex() }) "$gitRepoUrl/archive/$branch.zip"
         else "$gitRepoUrl/archive/refs/heads/$branch.zip"
 
+    private val githubArchiveUrlRegex = Regex("""^https://github\.com/([^/]+)/([^/]+)/archive/(.+)\.zip$""")
+
+    /** As of 23/10/26 `github.com/.../archive/...` answers with a redirect whose Content-Security-Policy header exceeds the 8192 bytes the ktor CIO engine accepts :/
+     *   so go straight to the host it redirects to. Other URLs are returned unchanged. */
+    @Pure
+    fun toCodeloadUrl(url: String): String {
+        val match = githubArchiveUrlRegex.matchEntire(url) ?: return url
+        val (owner, repo, ref) = match.destructured
+        return "https://codeload.github.com/$owner/$repo/zip/$ref"
+    }
+
     /** Format a download URL for a release archive */
     @Readonly
     private fun Repo.getUrlForReleaseZip() = "$html_url/archive/refs/tags/$release_tag.zip"
@@ -123,7 +130,6 @@ object GithubAPI {
     /**
      * Wait for rate limit to end if any and returns true if there was any rate limit
      */
-    @OptIn(ExperimentalTime::class)
     private suspend fun consumeRateLimit(resp: HttpResponse): Boolean {
         if (resp.status != HttpStatusCode.Forbidden && resp.status != HttpStatusCode.TooManyRequests) return false
 
@@ -383,7 +389,6 @@ object GithubAPI {
 
     /**
      * Download a mod and extract, deleting any pre-existing version.
-     * @param modsFolder Destination handle of mods folder - also controls Android internal/external.
      * @param updateProgressPercent A function recieving a download progress percentage (0-100) roughly every 100ms. Call will run under a Coroutine context.
      * @author **Warning**: This took a long time to get just right, so if you're changing this, ***TEST IT THOROUGHLY*** on _both_ Desktop _and_ Phone.
      * @return FileHandle for the downloaded Mod's folder or null if download failed.
@@ -393,7 +398,7 @@ object GithubAPI {
         updateProgressPercent: ((DownloadAndExtractState, Int?) -> Unit)? = null
     ): FileHandle? {
         val modsFolder = UncivGame.Current.files.getModsFolder()
-        
+
         var modNameFromFileName = name
 
         val defaultBranch = default_branch
@@ -430,7 +435,7 @@ object GithubAPI {
 
         // Thanks to: https://stackoverflow.com/a/74328603/10585461
         UncivKtor.client.prepareRequest {
-            url(zipUrl)
+            url(toCodeloadUrl(zipUrl))
             timeout { requestTimeoutMillis = Long.MAX_VALUE }
             if (updateProgressPercent != null) onDownload(::reportProgress)
         }.execute { resp ->
@@ -505,27 +510,39 @@ object GithubAPI {
         return finalDestination
     }
 
+    /** Blocks on stream and file I/O: callers must run this on [DAEMON][com.unciv.utils.Dispatcher.DAEMON] or [NON_DAEMON][com.unciv.utils.Dispatcher.NON_DAEMON] dispatchers, never on the GL dispatcher. */
+    @Suppress("BlockingMethodInNonBlockingContext")  // Both allowed dispatchers are unbounded cached thread pools
     private suspend fun extractZipStream(stream: ZipInputStream, unzipDestination: FileHandle) {
         // Note: resolveZipStructure re-iterates the content from the file system. We might do that here,
         // or keep the names for reuse, but that's complicated. Perf gains might not be worth it.
 
-        val job = coroutineContext[Job]
-        val destinationPath = unzipDestination.file().canonicalPath + File.separator
+        val job = currentCoroutineContext()[Job]
         // Actual unpacking
         try {
             while (job?.isActive != false) {
                 val entry = stream.nextEntry ?: break
                 if (entry.isDirectory) continue  // means we're not creating empty subdirectories, the subdirectory's contents come in other entries
-                val dest = unzipDestination.child(entry.name).file().canonicalFile
-                if (!dest.path.startsWith(destinationPath))
+                if (isUnsafeZipEntryName(entry.name))
                     throw ZipException("ZIP entry points outside the destination")
-                dest.parentFile?.mkdirs() // Gdx `parent` would hide the null Java delivers when at root
-                dest.outputStream().use { stream.copyTo(it) }
+                val dest = unzipDestination.child(entry.name)
+                dest.parent().mkdirs() // never root here: dest is always below unzipDestination
+                dest.write(false, 16384).use { stream.copyTo(it) }
                 stream.closeEntry()
+                yield()
             }
         } catch (ex: ZipException) {
             throw UncivShowableException("That is not a valid ZIP file", ex)
         }
+    }
+
+    /** Lexical zip-slip check: true if [name] could resolve outside the extraction folder. */
+    // Instead of using FileHandle.file().canonicalPath, which breaks in the teaVM build
+    private fun isUnsafeZipEntryName(name: String): Boolean {
+        if (name.isEmpty() || '\u0000' in name) return true
+        val normalized = name.replace('\\', '/')            // treat both separators as separators, for checking only
+        if (normalized.startsWith("/")) return true            // absolute (also UNC "\\server\...")
+        if (normalized.length >= 2 && normalized[1] == ':' && normalized[0].isLetter()) return true   // "C:..." drive paths
+        return normalized.split('/').any { it == ".." }
     }
 
     private val parseAttachmentDispositionRegex =
@@ -539,20 +556,6 @@ object GithubAPI {
         val match = parseAttachmentDispositionRegex.matchAt(disposition, 0)
             ?: return default.removeZipExtension()
         return match.groups[2]!!.value.removeZipExtension()
-    }
-
-    private fun FileHandle.renameOrMove(dest: FileHandle) {
-        // Gdx tries a java rename for Absolute and External, but NOT for Local - rectify that
-        if (type() == Files.FileType.Local) {
-            // See #5346: renameTo 'unpacks' a source folder if the destination exists and is an
-            // empty folder, dropping the name of the source entirely.
-            // Safer to ask for a move to the not-yet-existing full resulting path instead.
-            if (isDirectory)
-                if (file().renameTo(dest.child(name()).file())) return
-                else
-                    if (file().renameTo(dest.file())) return
-        }
-        moveTo(dest)
     }
 
     @Pure
@@ -600,7 +603,7 @@ object GithubAPI {
     ): Pair<FileHandle, String> {
         if (isValidModFolder(dir))
             return dir to defaultModName
-        val subdirs = dir.list(FileFilter { it.isDirectory })
+        val subdirs = dir.list().filter { it.isDirectory } // Not dir.list { it.isDirectory }: unsupported on WebGL
         if (subdirs.size != 1 || !isValidModFolder(subdirs[0]))
             throw UncivShowableException("Invalid Mod archive structure")
         return subdirs[0] to choosePrettierName(subdirs[0].name(), defaultModName)

@@ -1,8 +1,12 @@
 package com.unciv.utils
 
+import com.unciv.UncivGame
 import java.util.Locale
 
 interface PlatformSpecific {
+
+    /** Whether online multiplayer transport features are available on this platform. */
+    val supportsOnlineMultiplayer: Boolean get() = true
 
     /** Notifies player that his multiplayer turn started */
     fun notifyTurnStarted() {}
@@ -16,8 +20,30 @@ interface PlatformSpecific {
     /** If the OS localizes all error messages, this should provide a lookup */
     fun getSystemErrorMessage(errorCode: Int): String? = null
 
-    fun getGcCount(): Int
+    /** Completed garbage collections, or null when the platform does not expose this metric. */
+    fun getGcCount(): Int?
 
     /** Get system locale, on Android 13+ app-specific locale */
     fun getDefaultLocale(): Locale = Locale.getDefault()
+
+    /** FileHandle.file() works, so java.io.File operations (rename, canonical paths) are available. */
+    // See also: https://github.com/konsoletyper/teavm/issues/792
+    val hasJavaFileAccess: Boolean get() = true
+
+    /** Arbitrary HTTP downloads work (browsers are limited by CORS). */
+    val canDownloadFromUrl: Boolean get() = true
+
+    companion object {
+        private val noPlatform by lazy {
+            object : PlatformSpecific {
+                override var customDataDirectory: String?
+                    get() = null
+                    @Suppress("unused") set(value) {}
+                override fun getGcCount(): Int? = null
+            }
+        }
+        val current: PlatformSpecific
+            get() = (if (UncivGame.isCurrentInitialized()) UncivGame.Current as? PlatformSpecific else null)
+                ?: noPlatform
+    }
 }

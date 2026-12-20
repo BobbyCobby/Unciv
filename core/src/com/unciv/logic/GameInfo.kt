@@ -36,6 +36,8 @@ import com.unciv.models.translations.tr
 import com.unciv.ui.audio.MusicMood
 import com.unciv.ui.audio.MusicTrackChooserFlags
 import com.unciv.logic.files.FileConversions
+import com.unciv.models.InternationalProject
+import com.unciv.models.ruleset.Building
 import com.unciv.ui.screens.worldscreen.status.NextTurnProgress
 import com.unciv.utils.DebugUtils
 import com.unciv.utils.debug
@@ -46,6 +48,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -106,6 +109,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     var civilizations = ArrayList<Civilization>()
     var barbarians = BarbarianManager()
     var religions: HashMap<String, Religion> = hashMapOf()
+    var internationalProjects: HashMap<String, InternationalProject> = hashMapOf()
     var difficulty = "Chieftain" // difficulty is game-wide, think what would happen if 2 human players could play on different difficulties?
     var tileMap: TileMap = TileMap()
     var gameParameters = GameParameters()
@@ -121,7 +125,9 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
 
     /** Maps a civ to the civ they voted for - `null` on the value side means they abstained */
     var diplomaticVictoryVotesCast = HashMap<String, String?>()
-    // Set to false whenever the results still need te be processed
+    /** `true` once the results of the current vote have been processed by [processDiplomaticVictory].
+     *  Reset together with [diplomaticVictoryVotesCast] when the votes are cleared for the next round
+     *  (see `TurnManager.handleDiplomaticVictoryFlags`). Must be carried over by [clone]. */
     var diplomaticVictoryVotesProcessed = false
 
     /** The turn the replay history started recording.
@@ -160,6 +166,23 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     @Readonly
     fun isUnavailableBySettingsCached(obj: IHasUniques): Boolean =
         settingsUnavailability.computeIfAbsent(obj) { it.isUnavailableBySettings(this) }
+
+    @Readonly
+    fun getInternationalProject(name: String?): InternationalProject? =
+        internationalProjects[name]
+
+    fun getOrCreateInternationalProject(name: String): InternationalProject {
+        val project = internationalProjects.getOrPut(name) { InternationalProject(name) }
+        project.setTransients(this)
+        return project
+    }
+
+    fun initializeInternationalProjects() {
+        for (building in ruleset.buildings.values) {
+            if (building.type == Building.BuildingType.InternationalProject)
+                getOrCreateInternationalProject(building.name)
+        }
+    }
 
     @Transient
     lateinit var speed: Speed
@@ -202,6 +225,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
             .toCollection(ArrayList(civilizations.size))
         toReturn.barbarians = barbarians.clone()
         toReturn.religions.putAll(religions.asSequence().map { it.key to it.value.clone() })
+        toReturn.internationalProjects.putAll(internationalProjects.asSequence().map { it.key to it.value.clone() })
         toReturn.currentPlayer = currentPlayer
         toReturn.currentTurnStartTime = currentTurnStartTime
         toReturn.turns = turns
@@ -209,6 +233,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         toReturn.gameParameters = gameParameters
         toReturn.gameId = gameId
         toReturn.diplomaticVictoryVotesCast.putAll(diplomaticVictoryVotesCast)
+        toReturn.diplomaticVictoryVotesProcessed = diplomaticVictoryVotesProcessed
         toReturn.oneMoreTurnMode = oneMoreTurnMode
         toReturn.customSaveLocation = customSaveLocation
         toReturn.victoryData = victoryData?.copy()
@@ -250,14 +275,31 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         }
     }
 
-    @delegate:Transient
-    val civMap by lazy { civilizations.associateBy { it.civID } }
+    @Transient
+    var civMap: Map<String, Civilization> = mapOf()
+        private set
+        get() {
+            if (field.isEmpty()) updateCivMap()
+            return field
+        }
+    
+    fun clearCivilizations() {
+        civilizations.clear()
+        civMap = mapOf()
+    }
+    
+    fun updateCivMap() {
+        civMap = civilizations.associateBy { it.civID }
+    }
+
     /** Get a civ by name
      *  @throws NoSuchElementException if no civ of that name is in the game (alive or dead)! */
     @Readonly
     fun getCivilization(civID: String) = civMap[civID]
         ?: civilizations.first { it.civID == civID } // This is for spectators who are added in later, artificially
 
+    /** Get a civ by name
+     *  @return ``null`` if no civ of that name is in the game (alive or dead)! */
     @Readonly
     fun getCivilizationOrNull(civID: String) = civMap[civID]
         ?: civilizations.firstOrNull { it.civID == civID }
@@ -275,7 +317,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     /** @return Sequence of all cities in game, both major civilizations and city states */
     @Readonly fun getCities() = civilizations.asSequence().flatMap { it.cities }
     @Readonly fun getAliveCityStates() = civilizations.filter { it.isAlive() && it.isCityState }
-    @Readonly fun getAliveMajorCivs() = civilizations.filter { it.isAlive() && it.isMajorCiv() }
+    @Readonly fun getAliveMajorCivs() = civilizations.filter { it.isAlive() && it.isMajorCiv }
 
     /** Gets civilizations in their commonly used order - City-states last,
      *  otherwise alphabetically by culture and translation. [civToSortFirst] can be used to force
@@ -294,14 +336,14 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         return civilizations.asSequence()
             .filterNot {
                 it.isBarbarian ||
-                it.isSpectator() ||
+                it.isSpectator ||
                 !includeDefeated && it.isDefeated() ||
                 !includeCityStates && it.isCityState ||
                 additionalFilter?.invoke(it) == false
             }
             .sortedWith(
                 compareBy<Civilization> { it != civToSortFirst }
-                    .thenByDescending { it.isMajorCiv() }
+                    .thenByDescending { it.isMajorCiv }
                     .thenBy(collator) { it.civName.tr(hideIcons = true) }
             )
     }
@@ -309,7 +351,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     /** Returns the first spectator for a [playerId] or creates one if none found */
     fun getSpectator(playerId: String): Civilization {
         val gameSpectatorCiv = civilizations.firstOrNull {
-            it.isSpectator() && it.playerId == playerId
+            it.isSpectator && it.playerId == playerId
         }
         return gameSpectatorCiv ?: createTemporarySpectatorCiv(playerId)
 
@@ -320,6 +362,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         it.playerId = playerId
         it.playerMinutesBeforeForceResign = gameParameters.minutesUntilForceResign
         civilizations.add(it)
+        civMap = (civMap as LinkedHashMap).apply { set(it.civID, it) }
         it.gameInfo = this
         it.setNationTransient()
         it.cache.updateState()
@@ -366,7 +409,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     // Records the ranking stats of all major civs
     private fun recordRankingStats() {
         for (civ in civilizations) {
-            if (!civ.isMajorCiv() || !civ.isAlive()) continue
+            if (!civ.isMajorCiv || !civ.isAlive()) continue
             // Force uses a transient cache that is not invalidated on combat losses during other civs' turns
             civ.resetMilitaryMightCache()
             civ.statsHistory.recordRankingStats(civ)
@@ -426,7 +469,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         // If all players are defeated then let the first player control next turn
         @Readonly
         fun shouldAutoProcessOnlinePlayer(): Boolean =
-            isOnline && (player.isSpectator() || player.isDefeated() &&
+            isOnline && (player.isSpectator || player.isDefeated() &&
                 (civilizations.any { it.isHuman() && it.isAlive() }
                     || civilizations.first { it.isHuman() } != player))
 
@@ -476,7 +519,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
         TurnManager(player).startTurn(progressBar)
 
         // No popups for spectators
-        if (currentPlayerCiv.isSpectator())
+        if (currentPlayerCiv.isSpectator)
             currentPlayerCiv.popupAlerts.clear()
 
         // Play some nice music TODO: measuring actual play time might be nicer
@@ -765,6 +808,7 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
 
         // combinedGlobalUniques needs to be set before tileMap.setTransients!
         setGlobalTransients()
+        initializeInternationalProjects()
 
         tileMap.setTransients(ruleset)
 
@@ -777,17 +821,15 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
 
         if (currentPlayer == "") {
             currentPlayerCiv =
-                if (gameParameters.isOnlineMultiplayer) civilizations.first { it.isHuman() && !it.isSpectator() } // For MP, spectator doesn't get a 'turn'
+                if (gameParameters.isOnlineMultiplayer) civilizations.first { it.isHuman() && !it.isSpectator } // For MP, spectator doesn't get a 'turn'
                 else civilizations.first { it.isHuman() } // for non-MP games, you can be a spectator of an AI-only match, and you *do* get a turn, sort of
             currentPlayer = currentPlayerCiv.civID
         } else currentPlayerCiv = getCivilization(currentPlayer)
 
         for (religion in religions.values) religion.setTransients(this)
 
-
         for (civInfo in civilizations) civInfo.setTransients()
         tileMap.setNeutralTransients() // has to happen after civInfo.setTransients() sets owningCity
-
 
         convertFortify()
 
@@ -809,9 +851,26 @@ class GameInfo : IsPartOfGameInfoSerialization, HasGameInfoSerializationVersion 
     }
 
     fun setGlobalTransients() {
-        difficultyObject = ruleset.difficulties[difficulty]!!
-
-        speed = ruleset.speeds[gameParameters.speed]!!
+        fun Difficulty.estimateDifficulty() = buildingCostModifier + policyCostModifier + researchCostModifier + unhappinessModifier -
+            aiBuildingCostModifier - aiUnitCostModifier - aiUnhappinessModifier
+        difficultyObject = ruleset.difficulties[difficulty]
+            ?: ruleset.difficulties.values.maxByOrNull { it.estimateDifficulty() }
+            ?: throw UncivShowableException("Invalid game: Specifies a ruleset with no entries for [Difficulty]")
+        speed = ruleset.speeds[gameParameters.speed]
+            ?: when {
+                ruleset.speeds.isEmpty() ->
+                    throw UncivShowableException("Invalid game: Specifies a ruleset with no entries for [Speed]")
+                gameParameters.isOnlineMultiplayer -> {
+                    // Save-file speed is untrusted; keep the shown name bounded.
+                    val reportedSpeed = gameParameters.speed.take(64)
+                    throw UncivShowableException(
+                        "Game speed [$reportedSpeed] is missing from your local ruleset. Please check your ruleset or mod version before retrying."
+                    )
+                }
+                // Single-player: fall back to the middle-of-the-pack speed, the one whose general modifier is closest to 1
+                else ->
+                    ruleset.speeds.values.minBy { abs(it.modifier - 1f) }
+            }
 
         combinedGlobalUniques = GlobalUniques.combine(ruleset.globalUniques, speed, difficultyObject)
     }

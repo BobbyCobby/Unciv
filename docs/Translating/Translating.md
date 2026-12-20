@@ -36,7 +36,7 @@ When you ask to 'edit' a file in yairm210/Unciv, these stages happen _automatica
 
 ## Help! There's a <span style="color:red">red "x"</span> next to my PR!
 
-Unciv automatically runs unit tests on every PR or push adding commits (inless you're new, in which case someone needs to start the workflows).
+Unciv automatically runs unit tests on every PR or push adding commits (unless you're new, in which case someone needs to start the workflows).
 These contain checks for the rules already described here - a failure means either you didn't follow all the rules (see [Pitfalls](#pitfalls)), or problems outside your control.
 
 To see what went wrong, open your PR, look for the "failing check" entry under "Some checks were not successful", and click the "..." menu and "View details" (or look for the red "x" near a commit ID and click that).
@@ -78,12 +78,14 @@ If any of the following steps are beyond your skillset, ask for help. All but th
 ## Diacritics support
 
 When displaying text, the underlying libraries (libGdx and possibly lwjgl3/GWT) that Unciv uses assume one codepoint in the [UTF-16](https://en.wikipedia.org/wiki/UTF-16) representation corresponds to one rendered glyph,
-which causes incorrect display of languages making heavy use of diacritics or of characters outside the [basic multilinguial plane](https://en.wikipedia.org/wiki/Plane_(Unicode)#Basic_Multilingual_Plane) like most emoji.
+which causes incorrect display of languages making heavy use of diacritics or of characters outside the [basic multilingual plane](https://en.wikipedia.org/wiki/Plane_(Unicode)#Basic_Multilingual_Plane) like most emoji.
 A language file can activate a "trick", where combinations of codepoints that should render as one single glyph are mapped into a "fake alphabet",
 which is created on the fly in the [Private Use Area](https://en.wikipedia.org/wiki/Private_Use_Areas) defined by Unicode.
 
 To activate this feature, set `diacritics_support = true` in your translation. There are a few additional "settings" - translation lines where the "translation" is some control instruction instead.
 All of these are optional, though your language may show glitches unless you define some. For example, Bangla _needs_ a definition for U+09CD, where the Unicode category does not fully define the required behaviour.
+
+These are overrides, omitting them determines processing from Unicode character classes. Note that "left" and "right" mean "this should be processed together with the preceding codepoint in the string", and "this should be processed together with the following codepoint in the string", respectively. You can't derive that order from how a text looks in an editor.
 
 Each of the following definitions represents zero or more characters, and can simply list them as one string.
 For readability, they can also be quoted (" surrounding the entire definition), characters can be separated by spaces, or you can use standard "U+xxxx" representations (these need space separators).

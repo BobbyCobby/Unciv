@@ -1,5 +1,9 @@
 package com.unciv.logic.automation
 
+import com.unciv.view.TileView
+import com.unciv.view.GameView
+import com.unciv.view.CivView
+import com.unciv.view.ForeignCivView
 import com.unciv.logic.automation.Timers.Companion.timeThis
 import com.unciv.logic.city.City
 import com.unciv.logic.city.CityFocus
@@ -34,9 +38,14 @@ object Automation {
     }
 
     @Readonly
-    fun rankSpecialist(specialist: String, city: City): Float {
+    fun rankSpecialist(specialist: String, city: City): Float =
+        rankSpecialist(specialist, CityWorkRankingContext(city))
+
+    @Readonly
+    internal fun rankSpecialist(specialist: String, context: CityWorkRankingContext): Float {
+        val city = context.city
         val stats = city.cityStats.getStatsOfSpecialist(specialist)
-        var rank = rankStatsForCityWork(stats, city, true)
+        var rank = rankStatsForCityWork(stats, context, true)
         // derive GPP score
         var gpp = 0f
         if (city.getRuleset().specialists.containsKey(specialist)) { // To solve problems in total remake mods
@@ -48,54 +57,90 @@ object Automation {
         return rank
     }
 
-    // More complicated logic to properly weigh Food vs other Stats (esp Production)
-    @Readonly
-    private fun getFoodModWeight(city: City, surplusFood: Float): Float {
-        val speed = city.civ.gameInfo.speed.modifier
-        // Zero out Growth if close to Unhappiness limit
-        if (city.civ.getHappiness() < -8)
-            return 0f
-        if (city.civ.isAI()) {
-            // Value 1 Growth at less than 2 Production, but above 1 Production + 1 Gold
-            return 1.5f
-        }
-        // Human weights. May be different since AI Happiness is always "easier"
-        // Only apply these for Default to not interfere with Focus weights
-        if (city.getCityFocus() == CityFocus.NoFocus) {
-            if (city.population.population < 5)
-                return 2f
-            if (surplusFood > city.population.getFoodToNextPopulation() / (10 * speed))
-                return 0.75f // get Growth just under Production
+    /**
+     * Precomputed city-level constants for [rankStatsForCityWork], avoiding redundant unique queries
+     * and [CityStats] allocations when ranking many tiles/specialists in a single population pass.
+     */
+    internal class CityWorkRankingContext(val city: City) {
+        val cityAIFocus = city.getCityFocus()
+        val cityStatsObj = city.cityStats
+        val currentConstruction = city.cityConstructions.getCurrentConstruction()
+        val isPerpetualConstruction = currentConstruction is PerpetualConstruction
+        val allTechsAreResearched = city.civ.tech.allTechsAreResearched()
+        val isSmallCity = city.population.population < 10
+        val civGoldNegative = city.civ.stats.statsForNextTurn.gold < 0
+        val civHappiness = city.civ.getHappiness()
+        val isAI = city.civ.isAI()
+        val foodToNextPopThreshold = city.population.getFoodToNextPopulation() / (10 * city.civ.gameInfo.speed.modifier)
+        val growthNullified: Boolean
+        val growthMultiplier: Float
+        val specialistHappinessBonus: Float
+
+        init {
+            var nullified = false
+            city.forEachMatchingUnique(UniqueType.NullifiesGrowth, city.state) { _: Unique ->
+                nullified = true
+            }
+            growthNullified = nullified
+
+            if (nullified) {
+                growthMultiplier = 0f
+            } else {
+                var bonus = 1f
+                for (growthBonus in cityStatsObj.getGrowthBonus(1f)) {
+                    bonus += growthBonus.value.food
+                }
+                if (city.isWeLoveTheKingDayActive() && civHappiness >= 0) {
+                    bonus += 0.25f
+                }
+                growthMultiplier = bonus
+            }
+
+            var specHappiness = 0f
+            city.forEachMatchingUnique(UniqueType.UnhappinessFromPopulationTypePercentageChange, city.state) { unique: Unique ->
+                if (unique.params[1] == "Specialists" && city.matchesFilter(unique.params[2]))
+                    specHappiness -= unique.params[0].toFloat() / 100f
+            }
+            specialistHappinessBonus = specHappiness
         }
 
-        return 1f
+        @Readonly
+        fun getFoodModWeight(surplusFood: Float): Float {
+            if (civHappiness < -8) return 0f
+            if (isAI) return 1.5f
+            if (cityAIFocus == CityFocus.NoFocus) {
+                if (city.population.population < 5) return 2f
+                if (surplusFood > foodToNextPopThreshold) return 0.75f
+            }
+            return 1f
+        }
     }
 
     @Readonly
-    fun rankStatsForCityWork(stats: Stats, city: City, areWeRankingSpecialist: Boolean): Float
+    fun rankStatsForCityWork(stats: Stats, city: City, areWeRankingSpecialist: Boolean): Float =
+        rankStatsForCityWork(stats, CityWorkRankingContext(city), areWeRankingSpecialist)
+
+    @Readonly
+    internal fun rankStatsForCityWork(stats: Stats, context: CityWorkRankingContext, areWeRankingSpecialist: Boolean): Float
         = timeThis("Automation.rankStatsForCityWork") {
-        val cityAIFocus = city.getCityFocus()
+        val city = context.city
+        val cityAIFocus = context.cityAIFocus
         val yieldStats = stats.clone()
-        val cityStatsObj = city.cityStats
-        val civInfo = city.civ
-        val allTechsAreResearched = civInfo.tech.allTechsAreResearched()
+        val cityStatsObj = context.cityStatsObj
 
         if (areWeRankingSpecialist) {
             // Specialist Happiness Percentage Change 0f-1f
-            city.forEachMatchingUnique(UniqueType.UnhappinessFromPopulationTypePercentageChange, city.state) { unique: Unique ->
-                if (unique.params[1] == "Specialists" && city.matchesFilter(unique.params[2]))
-                    yieldStats.happiness -= (unique.params[0].toFloat() / 100f)  // relative val is negative, make positive
-            }
-            if (yieldStats.science == 3f || yieldStats.science >= 5f )
+            yieldStats.happiness += context.specialistHappinessBonus
+            if (yieldStats.science == 3f || yieldStats.science >= 5f)
                 yieldStats.science *= 1.3f
         }
 
-        val surplusFood = city.cityStats.currentCityStats[Stat.Food]
+        val surplusFood = cityStatsObj.currentCityStats[Stat.Food]
         val starving = surplusFood < 0
         // If current Production converts Food into Production, then calculate increased Production Yield
-        if (cityStatsObj.canConvertFoodToProduction(surplusFood, city.cityConstructions.getCurrentConstruction())) {
+        if (cityStatsObj.canConvertFoodToProduction(surplusFood, context.currentConstruction)) {
             // calculate delta increase of food->prod. This isn't linear
-            yieldStats.production += cityStatsObj.getProductionFromExcessiveFood(surplusFood+yieldStats.food) - cityStatsObj.getProductionFromExcessiveFood(surplusFood)
+            yieldStats.production += cityStatsObj.getProductionFromExcessiveFood(surplusFood + yieldStats.food) - cityStatsObj.getProductionFromExcessiveFood(surplusFood)
             yieldStats.food = 0f  // all food goes to 0
         }
 
@@ -110,7 +155,7 @@ object Automation {
             growthFood = 0f
         }
         yieldStats.food = 1f
-        
+
         // Apply base weights
         yieldStats.applyRankingWeights()
 
@@ -126,47 +171,32 @@ object Automation {
 
         // Growth is penalized when Unhappy, see GlobalUniques.json
         // No Growth if <-10, 1/4 if <0
-        // Reusing food growth code from CityStats.updateFinalStatList()
-        var growthNullifyingUnique = false
-        city.forEachMatchingUnique(UniqueType.NullifiesGrowth, city.state) { _: Unique ->
-            growthNullifyingUnique = true
-        }
-        if (!growthNullifyingUnique) {
-            var newGrowthFood = growthFood  // running count of growthFood
-            val cityStats = CityStats(city)
-            val growthBonuses = cityStats.getGrowthBonus(growthFood)
-            for (growthBonus in growthBonuses) {
-                newGrowthFood += growthBonus.value.food
-            }
-            if (city.isWeLoveTheKingDayActive() && city.civ.getHappiness() >= 0) {
-                newGrowthFood += growthFood / 4
-            }
-            newGrowthFood = newGrowthFood.coerceAtLeast(0f) // floor to 0 for safety
-            
-            yieldStats.food += newGrowthFood * foodBaseWeight * getFoodModWeight(city, surplusFood)
+        if (!context.growthNullified) {
+            val newGrowthFood = (growthFood * context.growthMultiplier).coerceAtLeast(0f)
+            yieldStats.food += newGrowthFood * foodBaseWeight * context.getFoodModWeight(surplusFood)
         }
 
-        if (city.population.population < 10) {
+        if (context.isSmallCity) {
             // "small city" - we care more about food and less about global problems like gold science and culture
             // Food already handled above. Gold/Culture have low weights in Stats already
             yieldStats.science /= 2
         }
 
-        if (city.civ.stats.statsForNextTurn.gold < 0) {
+        if (context.civGoldNegative) {
             // We have a global problem, we need to deal with it before it leads to science loss
             yieldStats.gold *= 2
         }
 
-        if (city.civ.getHappiness() < 5) {
+        if (context.civHappiness < 5) {
             yieldStats.happiness *= 2
         }
 
-        if (allTechsAreResearched) {
+        if (context.allTechsAreResearched) {
             // Science is useless at this point
             yieldStats.science *= 0
         }
 
-        if (city.cityConstructions.getCurrentConstruction() is PerpetualConstruction) {
+        if (context.isPerpetualConstruction) {
             // With 4:1 conversion of production to science, production is overvalued by a factor (12*4)/7 = 6.9
             yieldStats.production /= 6
         }
@@ -212,7 +242,7 @@ object Automation {
             val numberOfOurConnectedCities = findWaterConnectedCitiesAndEnemies.getReachedTiles()
                 .count { it.isCityCenter() && it.getOwner() == city.civ }
             val numberOfOurNavalMeleeUnits = findWaterConnectedCitiesAndEnemies.getReachedTiles()
-                .sumOf { it.getUnits().count { isNavalMeleeUnit(it.baseUnit) } }
+                .sumOf { it.getUnits().count { it.civ == city.civ && isNavalMeleeUnit(it.baseUnit) } }
                 
             isMissingNavalUnitsForCityDefence = numberOfOurConnectedCities > numberOfOurNavalMeleeUnits
 
@@ -225,7 +255,7 @@ object Automation {
         val militaryUnits = availableUnits
             .filter { it.isMilitary }
             .filterNot { removeShips && it.isWaterUnit }
-            .filter { allowSpendingResource(city.civ, it) }
+            .filter { allowSpendingResource(GameView(city.civ.gameInfo, city.civ).civView, it) }
             .filterNot {
                 // units that can't attack may be very strong meatshields, but current AI
                 // has trouble using them properly, and this conveniently filters out aircraft carriers
@@ -268,7 +298,8 @@ object Automation {
     }
 
     /** Determines whether [civInfo] should be allocating military to fending off barbarians */
-    fun afraidOfBarbarians(civInfo: Civilization): Boolean {
+    fun afraidOfBarbarians(civView: CivView): Boolean {
+        val civInfo = civView.getCiv()
         if (civInfo.isCityState || civInfo.isBarbarian)
             return false
 
@@ -304,18 +335,19 @@ object Automation {
     /** Checks resource scarcity making a construction undesirable. */
     @Readonly
     fun allowAutomatedConstruction(
-        civInfo: Civilization,
+        civView: CivView,
         city: City,
         construction: INonPerpetualConstruction
     ): Boolean {
-        return allowSpendingResource(civInfo, construction, city)
+        return allowSpendingResource(civView, construction, city)
     }
 
 
     /** Determines whether the AI should be willing to spend strategic resources to build
      *  [construction] for [civInfo], assumes that we are actually able to do so. */
     @Readonly
-    fun allowSpendingResource(civInfo: Civilization, construction: INonPerpetualConstruction, cityInfo: City? = null): Boolean {
+    fun allowSpendingResource(civView: CivView, construction: INonPerpetualConstruction, cityInfo: City? = null): Boolean {
+        val civInfo = civView.getCiv()
         // City states do whatever they want
         if (civInfo.isCityState)
             return true
@@ -384,7 +416,9 @@ object Automation {
     }
 
     @Readonly
-    fun threatAssessment(assessor: Civilization, assessed: Civilization): ThreatLevel {
+    fun threatAssessment(assessorView: CivView, assessedView: ForeignCivView): ThreatLevel {
+        val assessor = assessorView.getCiv()
+        val assessed = assessedView.getCiv()
         val powerLevelComparison =
             assessed.getStatForRanking(RankingType.Force) / assessor.getStatForRanking(RankingType.Force).toFloat()
         return when {
@@ -407,12 +441,13 @@ object Automation {
     @Readonly
     fun getTileForConstructionImprovement(city: City, improvement: TileImprovement): Tile? {
         val civ = city.civ
+        val civView = GameView(civ.gameInfo, civ).civView
         return city.getTiles().filter {
             (it.tileImprovement == null || improvementIsRemovable(city, it))
                 && it.improvementFunctions.canBuildImprovement(improvement, city.state)
         }.maxByOrNull { 
             // Needs to take into account future improvement layouts, and better placement of citadel-like improvements
-            rankStatsValue(it.stats.getStatDiffForImprovement(improvement, civ, city, it.stats.getTileStats(city, civ)), civ) + (
+            rankStatsValue(it.stats.getStatDiffForImprovement(improvement, civ, city, it.stats.getTileStats(city, civ)), civView) + (
                 if (improvement.hasUnique(UniqueType.DefensiveBonus)) { 
                     it.aerialDistanceTo(city.getCenterTile()) + it.getDefensiveBonus(false) } 
                 else 0).toFloat()
@@ -421,87 +456,26 @@ object Automation {
 
     // Ranks a tile for any purpose except the expansion algorithm of cities
     @Readonly
-    internal fun rankTile(tile: Tile?, civInfo: Civilization): Float {
-        if (tile == null) return 0f
+    internal fun rankTile(tile: TileView, civView: CivView): Float {
         val tileOwner = tile.getOwner()
-        if (tileOwner != null && tileOwner != civInfo) return 0f // Already belongs to another civilization, useless to us
-        val stats = tile.stats.getTileStats(null, civInfo)
-        var rank = rankStatsValue(stats, civInfo)
+        if (tileOwner != null && tileOwner != civView) return 0f // Already belongs to another civilization, useless to us
+        val stats = tile.getTileStats(civView)
+        var rank = rankStatsValue(stats, civView)
         if (tile.improvement == null) rank += 0.5f // improvement potential!
-        if (tile.isPillaged()) rank += 0.6f
-        val resource = tile.tileResource
-        if (civInfo.canSeeResource(resource)) {
+        val isPillaged = tile.improvementIsPillaged || tile.roadIsPillaged
+        if (isPillaged) rank += 0.6f
+        val resource = tile.getViewableResource(civView)
+        if (resource != null) {
             if (resource.resourceType != ResourceType.Bonus) rank += 1f // for usage
             if (tile.improvement == null) rank += 1f // improvement potential - resources give lots when improved!
-            if (tile.isPillaged()) rank += 1.1f // even better, repair is faster
+            if (isPillaged) rank += 1.1f // even better, repair is faster
         }
         return rank
     }
 
-    // Ranks a tile for the expansion algorithm of cities
     @Readonly
-    internal fun rankTileForExpansion(tile: Tile, city: City): Int {
-        // https://github.com/Gedemon/Civ5-DLL/blob/aa29e80751f541ae04858b6d2a2c7dcca454201e/CvGameCoreDLL_Expansion1/CvCity.cpp#L10301
-        // Apparently this is not the full calculation. The exact tiles are also
-        // dependent on which tiles are between the chosen tile and the city center
-        // Exact details are not implemented, but can be found in CvAStar.cpp:2119,
-        // function `InfluenceCost()`.
-        // Implementing these will require an additional variable for each terrainType
-        val distance = tile.aerialDistanceTo(city.getCenterTile())
-
-        // Higher score means tile is less likely to be picked
-        var score = distance * 100
-
-        // Resources are good: less points
-        val resource = tile.tileResource
-        if (city.civ.canSeeResource(resource)) {
-            if (resource.resourceType != ResourceType.Bonus) score -= 105
-            else if (distance <= city.getWorkRange()) score -= 104
-        } else {
-            // Water tiles without resources aren't great unless they're Atolls
-            if (tile.isWater) score += 3
-            // Can't work it anyways
-            if (distance > city.getWorkRange()) score += 100
-        }
-
-        if (tile.naturalWonder != null) score -= 105
-
-        // Straight up take the sum of all yields
-        score -= tile.stats.getTileStats(city, city.civ).sum().toInt()
-
-        // Check if we get access to better tiles from this tile
-        var adjacentNaturalWonder = false
-        var isContested = false
-
-        for (adjacentTile in tile.neighbors.filter { city.civ.hasExplored(it) && it.getOwner() != city.civ  }) {
-            // the neighbor tile is owned by another civ
-            if (adjacentTile.getOwner() != null) {
-                isContested = true
-                continue
-            }
-            // the neighbor tile is not owned by anyone
-            val adjacentDistance = city.getCenterTile().aerialDistanceTo(adjacentTile)
-            val adjacentResource = adjacentTile.tileResource
-            if (city.civ.canSeeResource(adjacentResource) &&
-                (adjacentDistance <= city.getWorkRange() || adjacentResource.resourceType != ResourceType.Bonus)
-            ) score -= 1
-            if (adjacentTile.naturalWonder != null) {
-                if (adjacentDistance <= city.getWorkRange()) adjacentNaturalWonder = true
-                score -= 1
-            }
-        }
-        if (adjacentNaturalWonder) score -= 1
-        if (isContested) score -= 1
-
-        // Tiles not adjacent to owned land are very hard to acquire
-        if (tile.neighbors.none { it.getCity() != null && it.getCity()!!.id == city.id })
-            score += 1000
-
-        return score
-    }
-
-    @Readonly
-    fun rankStatsValue(stats: Stats, civInfo: Civilization): Float {
+    fun rankStatsValue(stats: Stats, civView: CivView): Float {
+        val civInfo = civView.getCiv()
         var rank = 0.0f
         rank += stats.food * 1.2f //food get more value to keep city growing
 
